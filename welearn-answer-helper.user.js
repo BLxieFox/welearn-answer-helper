@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WE Learn 源码答案提取器
 // @namespace    local.welearn.answer
-// @version      1.1.0
+// @version      1.2.0
 // @description  读取当前页面及所有 iframe 的 HTML 源码与网络响应，自动提取题目答案并在右下角面板展示，可一键复制
 // @author       local
 // @match        *://*.sflep.com/*
@@ -15,7 +15,7 @@
 
     // 同一个 frame 只注入一次
     if (window.__WL_ANSWER_V__) return;
-    window.__WL_ANSWER_V__ = '1.1.0';
+    window.__WL_ANSWER_V__ = '1.2.0';
 
     /* =====================================================================
      * 0. 基础工具
@@ -290,6 +290,187 @@
 
         safeQuery(root, CW_CHOICE_SEL).forEach((el) => {
             added += cwChoiceItems(el, cwWhere(el, label));
+        });
+
+        added += scanSpeakingCourseware(root, label);
+        return added;
+    }
+
+    /* =====================================================================
+     * 1.6 新版听说教程（Angular 组件）
+     *
+     *   填空  <et-blank><span class="blank"></span>
+     *           <span class="key">标准答案</span></et-blank>
+     *
+     *   选择  <et-choice><li class="chosen key">正确选项</li></et-choice>
+     *
+     * 新版课件把答案放在 Angular 渲染后的自定义元素中。正确答案标记为
+     * `.key`；选择题同时可能带 `.chosen`，但只取 `.key` 才能避免把用户
+     * 的错误选择当成答案。
+     * ===================================================================== */
+
+    const ADV_FILL_SEL = 'et-blank';
+    const ADV_CHOICE_SEL = 'et-choice';
+
+    function advVisibleTab(el) {
+        try {
+            return el.closest('tab:not(.ng-hide)') || el.closest('et-item') || el.parentElement;
+        } catch (e) {
+            return el.parentElement;
+        }
+    }
+
+    function advWhere(root, label) {
+        let unit = '';
+        let section = '';
+        try {
+            const text = clean(root.textContent || '');
+            const m = text.match(/(Unit\s+\d+[^/]{0,48}\/\s*Part\s+[A-Z])/i);
+            if (m) unit = m[1];
+            const headings = safeQuery(root, 'h1, h2, h3, h4');
+            for (let i = 0; i < headings.length; i++) {
+                const t = clean(headings[i].textContent);
+                if (t && !/^[\d\s.、]+$/.test(t)) {
+                    section = t;
+                    break;
+                }
+            }
+        } catch (e) { /* ignore */ }
+        return [unit, section, label && label !== '本帧' ? label : '']
+            .filter(Boolean)
+            .join(' · ');
+    }
+
+    function advQuestion(el, sn) {
+        const target = el.querySelector('.blank') ||
+            el.querySelector('[contenteditable="true"]') || el;
+
+        let block = null;
+        try {
+            block = el.closest('tr') ||
+                el.closest('p') ||
+                el.closest('li') ||
+                advVisibleTab(el);
+        } catch (e) {
+            block = advVisibleTab(el);
+        }
+        if (!block) return (sn ? sn + ' ' : '') + CW_MARK;
+
+        const originalBlanks = safeQuery(block, '.blank');
+        const targetIndex = originalBlanks.indexOf(target);
+        const clone = block.cloneNode(true);
+
+        safeQuery(clone, '.key, .controls, .meta, .btn-group, .tip, script, style, audio, video, button')
+            .forEach((node) => {
+                try { node.remove(); } catch (e) { /* ignore */ }
+            });
+
+        safeQuery(clone, '.blank').forEach((node, i) => {
+            const mark = i === targetIndex ? CW_MARK : CW_OTHER;
+            try {
+                node.replaceWith(clone.ownerDocument.createTextNode(mark));
+            } catch (e) {
+                node.textContent = mark;
+            }
+        });
+
+        let body = clean(clone.textContent);
+        if (!body || body.indexOf(CW_MARK) < 0) body = CW_MARK + ' ' + body;
+        if (body.length > 180) {
+            const p = body.indexOf(CW_MARK);
+            body = (p > 70 ? '…' : '') +
+                body.slice(Math.max(0, p - 70), p) + CW_MARK +
+                body.slice(p + 1, p + 90) +
+                (p + 90 < body.length ? '…' : '');
+        }
+        return (sn ? sn + ' ' : '') + body;
+    }
+
+    function advChoiceQuestion(el, fallbackIndex) {
+        let index = parseInt(el.getAttribute('et-index') || '', 10);
+        if (!isFinite(index) || index < 1) index = fallbackIndex + 1;
+
+        const tab = advVisibleTab(el);
+        let questions = [];
+        try {
+            const heading = safeQuery(tab, 'h1, h2, h3, h4').find((node) =>
+                /Questions?\s+for/i.test(clean(node.textContent))
+            );
+            if (heading && heading.parentElement) {
+                questions = safeQuery(heading.parentElement, 'ol > li, ul > li')
+                    .filter((li) => !li.closest(
+                        'et-choice, .video-js, et-audio, et-wordbank, .vjs-menu-content'
+                    ));
+            }
+            if (!questions.length) {
+                questions = safeQuery(tab, 'li').filter((li) => {
+                    if (li.closest('et-choice, .video-js, et-audio, et-wordbank, .vjs-menu-content')) {
+                        return false;
+                    }
+                    const t = clean(li.textContent);
+                    return t.length >= 5 && !/^Word Bank$/i.test(t);
+                });
+            }
+        } catch (e) { /* ignore */ }
+
+        let stem = clean(questions[index - 1] && questions[index - 1].textContent);
+        if (!stem) {
+            let prev = el.previousElementSibling;
+            for (let i = 0; prev && i < 4; i++, prev = prev.previousElementSibling) {
+                const t = clean(prev.textContent);
+                if (t.length >= 6) {
+                    stem = t;
+                    break;
+                }
+            }
+        }
+        return (index ? index + '. ' : '') + clip(stem || '选择题', 150);
+    }
+
+    function scanSpeakingCourseware(root, label) {
+        let added = 0;
+        const where = advWhere(root, label);
+
+        safeQuery(root, ADV_FILL_SEL).forEach((el) => {
+            const keyEl = el.querySelector('.key');
+            const answer = keyEl ? clean(keyEl.textContent) : '';
+            if (!answer) return;
+
+            const item = el.closest('et-item');
+            const allBlanks = item ? safeQuery(item, ADV_FILL_SEL) : [el];
+            const index = allBlanks.indexOf(el);
+            const sn = index >= 0 ? String(index + 1) + '.' : '';
+
+            addItem({
+                kind: '听说教程 · 填空',
+                question: advQuestion(el, sn),
+                answer: clip(answer, 400),
+                where: where,
+                score: 120
+            });
+            added++;
+        });
+
+        safeQuery(root, ADV_CHOICE_SEL).forEach((el, choiceIndex) => {
+            const options = safeQuery(el, 'li');
+            const correct = options.filter((li) => li.classList && li.classList.contains('key'));
+            if (!correct.length) return;
+
+            const answers = correct.map((li) => {
+                const i = options.indexOf(li);
+                const letter = String.fromCharCode(65 + (i >= 0 ? i : 0));
+                return letter + '. ' + clip(clean(li.textContent), 220);
+            }).filter((s) => !/^\w\.\s*$/.test(s));
+
+            if (!answers.length) return;
+            addItem({
+                kind: '听说教程 · 选择',
+                question: advChoiceQuestion(el, choiceIndex),
+                answer: answers.join(' / '),
+                where: where,
+                score: 121
+            });
+            added++;
         });
 
         return added;
@@ -784,6 +965,8 @@
     let ui = null;
     let minimized = false;
     let showDebug = false;
+    let currentFilter = 'all';
+    let panelHidden = false;
     let renderTimer = null;
     const navItems = [];
 
@@ -800,84 +983,174 @@
 
     const CSS_TEXT = `
 :host { all: initial; }
-.wrap {
-  all: initial;
-  display: block;
-  position: relative;
-  width: 384px;
-  max-width: 92vw;
-  font: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-  color: #1f2937;
-  background: #fff;
-  border: 1px solid #d8e0ea;
-  border-radius: 10px;
-  box-shadow: 0 10px 30px rgba(15,23,42,.18);
-  overflow: hidden;
+.wrap, .bubble, .wrap * {
+  box-sizing: border-box;
+  font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
 }
-.wrap * { box-sizing: border-box; font-family: inherit; }
+.wrap {
+  width: 430px;
+  max-width: 94vw;
+  color: #172033;
+  background: rgba(255,255,255,.97);
+  border: 1px solid rgba(148,163,184,.42);
+  border-radius: 16px;
+  box-shadow: 0 18px 55px rgba(15,23,42,.2), 0 2px 8px rgba(15,23,42,.08);
+  overflow: hidden;
+  backdrop-filter: blur(16px);
+}
 .hd {
-  display: flex; align-items: center; gap: 6px;
-  padding: 7px 9px;
-  background: #f3f6fa;
-  border-bottom: 1px solid #e3e9f1;
+  display: flex; align-items: center; gap: 10px;
+  min-height: 50px; padding: 9px 11px 9px 13px;
+  background: linear-gradient(120deg, #f8fbff 0%, #eef7ff 55%, #f3f7ff 100%);
+  border-bottom: 1px solid #e3eaf3;
   cursor: move; user-select: none;
 }
-.title { font-weight: 600; font-size: 13px; color: #0f172a; }
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.logo {
+  display: grid; place-items: center; width: 30px; height: 30px;
+  border-radius: 10px; color: #fff; font-size: 11px; font-weight: 800;
+  letter-spacing: -.3px; background: linear-gradient(145deg, #0ea5e9, #2563eb);
+  box-shadow: 0 4px 12px rgba(37,99,235,.25);
+}
+.title { font-size: 14px; line-height: 1.2; font-weight: 700; color: #0f172a; }
+.subtitle { margin-top: 2px; font-size: 10px; color: #64748b; }
 .count {
-  min-width: 20px; padding: 0 6px; height: 18px; line-height: 18px;
-  text-align: center; border-radius: 9px;
-  background: #0ea5e9; color: #fff; font-size: 11px; font-weight: 600;
+  min-width: 23px; height: 21px; padding: 0 7px; border-radius: 11px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #0f172a; color: #fff; font-size: 11px; font-weight: 700;
 }
-.sp { flex: 1 1 auto; }
-button {
-  all: unset; cursor: pointer;
-  padding: 2px 7px; border-radius: 6px;
-  font-size: 12px; color: #334155;
-  background: #fff; border: 1px solid #d8e0ea;
+.hd-actions { display: flex; align-items: center; gap: 4px; }
+.icon {
+  all: unset; width: 28px; height: 28px; border-radius: 9px; cursor: pointer;
+  display: grid; place-items: center; color: #475569; font-size: 16px;
 }
-button:hover { background: #eef6ff; border-color: #93c5fd; color: #0369a1; }
-button:active { background: #dbeafe; }
-.bd { max-height: 58vh; overflow: auto; }
-.empty { padding: 18px 14px; color: #64748b; font-size: 12px; line-height: 1.7; }
-.item { padding: 8px 10px; border-bottom: 1px dashed #e8edf4; cursor: pointer; }
-.item:hover { background: #f7fbff; }
-.q { color: #64748b; font-size: 12px; margin-bottom: 2px; word-break: break-word; }
-.a { color: #0f172a; font-size: 13px; font-weight: 600; word-break: break-word; white-space: pre-wrap; }
-.m { color: #94a3b8; font-size: 11px; margin-top: 2px; }
+.icon:hover { color: #0369a1; background: rgba(14,165,233,.1); }
+.bd { max-height: 58vh; overflow: auto; scrollbar-width: thin; }
+.hero {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 13px 8px; color: #64748b; font-size: 11px;
+}
+.status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shortcut { flex: none; color: #94a3b8; }
+.filters {
+  display: flex; gap: 5px; padding: 0 12px 9px;
+  border-bottom: 1px solid #edf1f6;
+}
+.filter {
+  all: unset; cursor: pointer; padding: 4px 9px; border-radius: 8px;
+  color: #64748b; font-size: 11px; font-weight: 600;
+  border: 1px solid transparent;
+}
+.filter:hover { color: #1d4ed8; background: #f2f7ff; }
+.filter.active { color: #1d4ed8; background: #eaf3ff; border-color: #cfe2ff; }
+.list { padding: 6px 8px 8px; }
+.empty {
+  padding: 26px 18px 28px; color: #64748b; text-align: center; font-size: 12px;
+  line-height: 1.75;
+}
+.empty strong { display: block; margin-bottom: 3px; color: #334155; font-size: 13px; }
+.item {
+  position: relative; padding: 10px 11px 10px 36px; margin: 3px 2px;
+  border: 1px solid #e9eef5; border-radius: 11px; cursor: pointer;
+  background: #fff; transition: border-color .15s, background .15s, transform .15s;
+}
+.item:hover { border-color: #b9d8ff; background: #fafdff; transform: translateY(-1px); }
+.idx {
+  position: absolute; top: 11px; left: 10px; width: 19px; height: 19px;
+  display: grid; place-items: center; border-radius: 6px;
+  background: #eef3f8; color: #64748b; font-size: 10px; font-weight: 700;
+}
+.q { color: #667085; font-size: 11.5px; line-height: 1.55; margin-bottom: 5px; word-break: break-word; }
+.a { color: #0f172a; font-size: 13px; line-height: 1.6; font-weight: 650; word-break: break-word; white-space: pre-wrap; }
+.m {
+  display: flex; align-items: center; gap: 6px; margin-top: 6px;
+  color: #94a3b8; font-size: 10px; line-height: 1.4;
+}
+.tag {
+  flex: none; padding: 1px 6px; border-radius: 5px;
+  color: #0369a1; background: #e8f6ff; font-weight: 650;
+}
+.ft {
+  display: flex; gap: 7px; padding: 9px 11px 11px;
+  border-top: 1px solid #e9eef5; background: #fbfdff;
+}
+.btn {
+  all: unset; cursor: pointer; min-height: 32px; padding: 0 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 9px; border: 1px solid #d8e3ef;
+  background: #fff; color: #38506b; font-size: 11.5px; font-weight: 650;
+}
+.btn:hover { border-color: #9cc7f7; color: #075985; background: #f4faff; }
+.btn.primary { flex: 1; border-color: #1d4ed8; background: #1d4ed8; color: #fff; }
+.btn.primary:hover { border-color: #1e40af; background: #1e40af; }
 .dbg {
-  padding: 8px 10px;
-  font: 11px/1.5 ui-monospace, Consolas, monospace;
-  color: #334155; white-space: pre-wrap; word-break: break-all;
-  background: #fbfdff;
+  margin: 0 9px 9px; padding: 10px; border-radius: 10px;
+  font: 10.5px/1.55 ui-monospace, Consolas, monospace;
+  color: #334155; white-space: pre-wrap; word-break: break-all; background: #f7f9fc;
+  border: 1px solid #e8edf4;
 }
 .toast {
-  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
-  background: rgba(15,23,42,.9); color: #fff;
-  padding: 5px 10px; border-radius: 6px; font-size: 12px;
-  pointer-events: none;
+  position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%);
+  background: rgba(15,23,42,.94); color: #fff;
+  padding: 6px 11px; border-radius: 8px; font-size: 11px;
+  pointer-events: none; box-shadow: 0 7px 20px rgba(15,23,42,.2);
 }
+.bubble {
+  display: none; align-items: center; gap: 7px; width: max-content;
+  padding: 8px 11px; border-radius: 12px; cursor: pointer;
+  color: #fff; background: #0f172a; border: 1px solid rgba(255,255,255,.14);
+  box-shadow: 0 10px 30px rgba(15,23,42,.22); font-size: 12px; font-weight: 700;
+}
+.bubble.show { display: flex; }
+.bubble .mini {
+  display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px;
+  background: linear-gradient(145deg, #0ea5e9, #2563eb); font-size: 9px;
+}
+.wrap.minimized .bd, .wrap.minimized .ft { display: none; }
 .hidden { display: none !important; }
 `;
 
     const HTML_TEXT = `
 <div class="wrap">
   <div class="hd">
-    <span class="title">答案提取</span>
-    <span class="count">0</span>
-    <span class="sp"></span>
-    <button data-act="scan">重扫</button>
-    <button data-act="copy">复制</button>
-    <button data-act="copya">只答案</button>
-    <button data-act="debug">调试</button>
-    <button data-act="clear">清空</button>
-    <button data-act="min">—</button>
+    <div class="brand">
+      <span class="logo">WE</span>
+      <div>
+        <div class="title">答案助手 <span class="count">0</span></div>
+        <div class="subtitle">自动识别当前听说教程页面</div>
+      </div>
+    </div>
+    <div class="hd-actions">
+      <button class="icon" data-act="scan" title="重新扫描 (Alt+S)">↻</button>
+      <button class="icon" data-act="min" title="折叠">—</button>
+      <button class="icon" data-act="close" title="隐藏">×</button>
+    </div>
   </div>
   <div class="bd">
-    <div class="empty">正在扫描页面源码…<br>若长时间为空，点击「调试」查看已抓到什么。</div>
+    <div class="hero">
+      <span class="status">正在扫描课件…</span>
+      <span class="shortcut">Alt + A 显示/隐藏</span>
+    </div>
+    <div class="filters">
+      <button class="filter active" data-filter="all">全部</button>
+      <button class="filter" data-filter="fill">填空</button>
+      <button class="filter" data-filter="choice">选择</button>
+    </div>
+    <div class="empty">
+      <strong>正在识别答案</strong>
+      切换练习 Tab 后会自动重扫；也可以点右上角 ↻。
+    </div>
     <div class="list"></div>
     <div class="dbg hidden"></div>
   </div>
+  <div class="ft">
+    <button class="btn primary" data-act="copya">复制答案</button>
+    <button class="btn" data-act="copy">复制题解</button>
+    <button class="btn" data-act="clear">清空</button>
+    <button class="btn" data-act="debug">调试</button>
+  </div>
 </div>
+<div class="bubble" data-act="restore"><span class="mini">WE</span>答案</div>
 `;
 
     function ensurePanel() {
@@ -897,7 +1170,10 @@ button:active { background: #dbeafe; }
             list: shadow.querySelector('.list'),
             empty: shadow.querySelector('.empty'),
             dbg: shadow.querySelector('.dbg'),
-            bd: shadow.querySelector('.bd')
+            bd: shadow.querySelector('.bd'),
+            status: shadow.querySelector('.status'),
+            bubble: shadow.querySelector('.bubble'),
+            filters: Array.prototype.slice.call(shadow.querySelectorAll('[data-filter]'))
         };
 
         shadow.addEventListener('click', onPanelClick);
@@ -984,6 +1260,13 @@ button:active { background: #dbeafe; }
     }
 
     function onPanelClick(e) {
+        const filter = e.target.closest('[data-filter]');
+        if (filter) {
+            currentFilter = filter.getAttribute('data-filter') || 'all';
+            render();
+            return;
+        }
+
         const btn = e.target.closest('[data-act]');
         if (btn) {
             const act = btn.getAttribute('data-act');
@@ -994,8 +1277,17 @@ button:active { background: #dbeafe; }
             else if (act === 'debug') { showDebug = !showDebug; render(); }
             else if (act === 'min') {
                 minimized = !minimized;
-                ui.bd.classList.toggle('hidden', minimized);
+                ui.wrap.classList.toggle('minimized', minimized);
                 btn.textContent = minimized ? '+' : '—';
+                btn.title = minimized ? '展开' : '折叠';
+            } else if (act === 'close') {
+                panelHidden = true;
+                ui.wrap.classList.add('hidden');
+                ui.bubble.classList.add('show');
+            } else if (act === 'restore') {
+                panelHidden = false;
+                ui.wrap.classList.remove('hidden');
+                ui.bubble.classList.remove('show');
             }
             return;
         }
@@ -1013,9 +1305,20 @@ button:active { background: #dbeafe; }
         if (!ui) return;
         if (!IS_TOP) return;
 
-        const list = sortedFindings();
+        const all = sortedFindings();
+        const list = currentFilter === 'all' ? all : all.filter((it) => {
+            if (currentFilter === 'fill') return /填空/.test(it.kind);
+            if (currentFilter === 'choice') return /选择/.test(it.kind);
+            return true;
+        });
         ui.count.textContent = String(list.length);
         ui.empty.classList.toggle('hidden', list.length > 0);
+        ui.filters.forEach((btn) => {
+            btn.classList.toggle('active', btn.getAttribute('data-filter') === currentFilter);
+        });
+        ui.status.textContent = all.length
+            ? '已识别 ' + all.length + ' 条 · 点击任意答案可复制'
+            : '未识别到答案 · 切换题目或重扫';
 
         ui.list.textContent = '';
         const frag = document.createDocumentFragment();
@@ -1025,9 +1328,13 @@ button:active { background: #dbeafe; }
             row.dataset.answer = it.answer;
             row.title = '点击复制这条答案';
 
+            const idx = document.createElement('div');
+            idx.className = 'idx';
+            idx.textContent = String(i + 1);
+
             const q = document.createElement('div');
             q.className = 'q';
-            q.textContent = (i + 1) + '. ' + (it.question || '(未识别题干)');
+            q.textContent = it.question || '（未识别题干）';
 
             const a = document.createElement('div');
             a.className = 'a';
@@ -1035,8 +1342,15 @@ button:active { background: #dbeafe; }
 
             const m = document.createElement('div');
             m.className = 'm';
-            m.textContent = it.kind + (it.where ? ' · ' + it.where : '');
+            const tag = document.createElement('span');
+            tag.className = 'tag';
+            tag.textContent = it.kind;
+            const where = document.createElement('span');
+            where.textContent = it.where || '';
+            m.appendChild(tag);
+            m.appendChild(where);
 
+            row.appendChild(idx);
             row.appendChild(q);
             row.appendChild(a);
             row.appendChild(m);
@@ -1054,7 +1368,7 @@ button:active { background: #dbeafe; }
 
     function buildDebugText() {
         const lines = [];
-        lines.push('版本: 1.1.0');
+        lines.push('版本: 1.2.0');
         lines.push('地址: ' + location.href);
         lines.push('同源 iframe: ' + countFrames());
         lines.push('抓取响应: ' + capturedCount + ' 条（有效扫描 ' + textScans + '/' + MAX_TEXT_SCANS + '）');
@@ -1126,6 +1440,26 @@ button:active { background: #dbeafe; }
         notifyParent();
     }
 
+    let dynamicScanTimer = null;
+
+    function observeDynamicContent() {
+        if (!document.body || !window.MutationObserver) return;
+        const observer = new MutationObserver((records) => {
+            if (!records.length) return;
+            clearTimeout(dynamicScanTimer);
+            dynamicScanTimer = setTimeout(() => {
+                if (IS_TOP) scanAll();
+                else scanOwn();
+            }, 320);
+        });
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class', 'hidden']
+        });
+    }
+
     function start() {
         if (!document.body) { setTimeout(start, 200); return; }
 
@@ -1133,11 +1467,13 @@ button:active { background: #dbeafe; }
             ensurePanel();
             scanAll();
             setTimeout(scanAll, 1500);
+            observeDynamicContent();
             setInterval(() => {
                 if (document.visibilityState !== 'hidden') scanAll();
             }, SCAN_INTERVAL);
         } else {
             scanOwn();
+            observeDynamicContent();
             setInterval(() => {
                 if (document.visibilityState !== 'hidden') scanOwn();
             }, SCAN_INTERVAL);
@@ -1165,7 +1501,9 @@ button:active { background: #dbeafe; }
         const k = (e.key || '').toLowerCase();
         if (k === 'a') {
             if (!host) return;
-            host.style.display = host.style.display === 'none' ? '' : 'none';
+            panelHidden = !panelHidden;
+            ui.wrap.classList.toggle('hidden', panelHidden);
+            ui.bubble.classList.toggle('show', panelHidden);
             e.preventDefault();
         } else if (k === 's') {
             scanAll();

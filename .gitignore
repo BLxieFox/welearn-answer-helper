@@ -1,10 +1,8 @@
 # 依赖
 node_modules/
-package-lock.json
 
 # 测试产物
 *.log
-test/
 tmp/
 
 # 编辑器 / 系统

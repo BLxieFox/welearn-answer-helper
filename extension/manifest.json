@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "WE Learn 答案助手",
+  "version": "1.2.0",
+  "description": "从 WE Learn 课件页面中只读提取答案，支持新版听说教程的填空与选择题。",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.sflep.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ],
+  "minimum_chrome_version": "111"
+}

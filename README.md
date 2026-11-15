@@ -1,95 +1,79 @@
-# WE Learn 源码答案提取器
+# WE Learn 答案助手
 
-一个 Tampermonkey 用户脚本：读取 **WE Learn 视听说 / 综合教程** 课件页面源码里**本来就带着的答案字段**，在页面右下角用一个悬浮面板展示出来，支持一键复制。
+WE Learn 课件答案只读提取工具。项目同时提供 **Microsoft Edge / Chrome Manifest V3 扩展**和 **Tampermonkey 用户脚本**，可读取页面中已经加载的正确答案并在悬浮面板中展示。
 
-> **只读提取，不会自动填空、不会自动提交。** 脚本不点击任何按钮、不修改任何输入框，也不调用平台的提交接口。
+> 工具不会自动填空、点击平台提交按钮或调用提交接口。请仅用于个人学习、答案核对和错题复盘，并遵守学校及课程平台的使用规定。
 
-## 效果
+## 本次更新
 
-打开任意一个练习页（填空 / 选择 / 长文本作答），右下角面板会自动列出这一页的题目和答案：
+- 新增新版“听说教程”Angular 课件支持：
+  - `et-blank` 填空题读取 `.key` 标准答案。
+  - `et-choice` 选择题读取正确选项上的 `.key` 标记。
+  - 自动生成空位所在的句子、表格行或对应问题作为题干。
+- 保留旧版视听说 / 综合教程的 `data-solution`、原生选项和网络响应兼容逻辑。
+- 切换 Word Bank / Exercise Tab 后，通过 `MutationObserver` 自动重扫。
+- 重新设计悬浮面板：筛选、来源标签、折叠、隐藏与快捷恢复、单条复制和一键复制。
+- 扩展使用 `world: "MAIN"`，可以读取页面自身的运行时结构和网络响应。
 
-```
-答案提取 10   重扫  复制  只答案  调试  清空  —
+## 安装扩展
 
-3. …grow is just as important, ▢ more important than ▢ what you are good at…
-understanding
-课件 填空 · Reading Task>Language Sense Enhancement>Task 1
+1. 在 Edge 地址栏打开 `edge://extensions`。
+2. 开启“开发人员模式”。
+3. 点击“加载解压缩的扩展”，选择本仓库的 `extension` 目录。
+4. 打开或刷新 WE Learn 页面。
 
-4. ▢ and grow and that will only happen if you have goals ▢ what skills you want to ▢…
-improve
-课件 填空 · Reading Task>Language Sense Enhancement>Task 1
-```
+扩展匹配 `*://*.sflep.com/*` 并注入所有 frame，因此外层的 `welearn.sflep.com` 页面和课件 iframe `centercourseware.sflep.com` 都会运行。
 
-- **重扫**：手动重新扫描当前页面与 iframe
-- **复制**：复制「题号 + 题干 → 答案」的完整清单
-- **只答案**：仅复制答案，一行一个，方便对着空格逐个填
-- **调试**：查看版本、抓到的网络响应、课程目录、每条候选的置信度来源
-- **清空**：清空当前收集到的结果
-- 单击面板里的任意一条 = 复制那条答案
-- 快捷键：`Alt + A` 显示/隐藏面板，`Alt + S` 重扫
+## 安装用户脚本
 
-## 安装
+1. 安装 Tampermonkey。
+2. 打开 [`welearn-answer-helper.user.js`](./welearn-answer-helper.user.js) 的 Raw 地址并安装。
+3. 刷新 WE Learn 页面。
 
-1. 在 Edge / Chrome 里安装 [Tampermonkey](https://www.tampermonkey.net/) 扩展。
-2. 打开本仓库里的 [`welearn-answer-helper.user.js`](./welearn-answer-helper.user.js)，点右上角 **Raw**。
-   Tampermonkey 会自动拦截并弹出安装页，点「安装」即可。
-3. 打开 WE Learn 课程页面，右侧面板出现即表示生效。
+## 使用
 
-> Edge 里第一次使用需要在 `edge://extensions` 打开「允许用户脚本」，否则脚本不会运行。
-> 如果页面里没出现面板，先确认扩展列表里 Tampermonkey 处于启用状态，再刷新页面。
+- 面板自动显示当前课件中的填空答案和选择题正确项。
+- 顶部“填空 / 选择”可筛选题型。
+- 点击一条答案只复制该条；“复制答案”按一行一个复制；“复制题解”包含题干。
+- `Alt + A` 显示或隐藏面板，`Alt + S` 重新扫描。
+- “调试”显示版本、iframe 数量、网络响应和候选答案来源。
 
 ## 支持范围
 
-| 题型 | 课件里的标记 | 是否支持 |
+| 课件 | 题型 | 数据来源 |
 | --- | --- | --- |
-| 单项选择 | `[data-controltype="choice"]` + `ul[data-itemtype="options"] > li[data-solution]` | ✅ |
-| 完形 / 填空 | `[data-controltype="filling"]` + `input[data-solution]` | ✅ |
-| 长文本作答 | `[data-controltype="fillinglong"]` + `textarea[data-solution]` | ✅ |
-| 阅读、听力、视频页 | 无答案字段 | — 面板显示 0 条 |
+| 新版听说教程 | 填空、选择 | `et-blank .key`、`et-choice li.key` |
+| 旧版静态课件 | 填空 | `[data-solution]` / 结果区 |
+| 旧版静态课件 | 选择 | `ul[data-itemtype="options"] > li[data-solution]` |
+| 通用页面 | 常见答案字段 | `data-answer`、`.correct`、隐藏答案字段、JSON、网络响应 |
 
-## 工作原理
+听力原文、纯音频播放页和开放式口语录音没有统一的标准答案字段，工具不会伪造答案。
 
-课件（`centercourseware.sflep.com/.../unit_xx/mainN.html`）是静态 HTML，正确答案在生成页面时就已经写进了 DOM：
+## 开发与构建
 
-```html
-<!-- 填空：答案在 data-solution 里，同时结果区也带着一份 -->
-<div data-controltype="filling" data-id="u1_7_f1">
-  <span data-itemtype="sn">1)</span>
-  <div>
-    <input type="text" data-itemtype="input" data-solution="Finding out">
-    <div data-itemtype="result">Finding out</div>
-  </div>
-</div>
+用户脚本是唯一源代码；扩展的 `extension/content.js` 由构建脚本生成：
 
-<!-- 选择：正确项带 data-solution 属性（值常常是空字符串，看的是属性存在与否） -->
-<div data-controltype="choice" data-id="u1_6_1">
-  <span data-itemtype="sn">1</span>
-  <span data-itemtype="stem">题干…</span>
-  <ul data-itemtype="options">
-    <li data-solution="">A 正确项</li>
-    <li>B 错误项</li>
-  </ul>
-</div>
+```bash
+npm run build
+npm run check
 ```
 
-脚本做的事情就是把这几个标记读出来，并且在读取时：
+修改 `welearn-answer-helper.user.js` 后，务必重新运行 `npm run build`，再提交生成的扩展文件。
 
-1. **优先走课件原生格式**（上面三种），命中后不再跑通用规则，避免误报；
-2. 题干由空位所在容器序列化而来，其它空位显示为 `▢`，当前空位是 `①`，再截取前后各 50 字，所以每一条都能对上是哪一句；
-3. 把 `data-controltype` 属于工具栏 / 音频 / 翻页 / 提交按钮之类的节点整棵跳过，不会把「Submit」「尚未提交」混进题干；
-4. 子 frame 通过 `postMessage` 把结果汇总到外层页面，面板始终只有一个；
-5. 通用兜底通道（`data-answer` / `.correct` / JSON 响应 / 正文里的「答案：」）只在课件原生格式一条都没命中时才会跑，用于兼容其它课程平台。
+## 目录
+
+```text
+welearn-answer-helper.user.js   # Tampermonkey 用户脚本 / 源文件
+extension/manifest.json         # Edge / Chrome Manifest V3 扩展
+extension/content.js            # 构建生成的扩展内容脚本
+scripts/build-extension.mjs     # 用户脚本 -> 扩展构建脚本
+```
 
 ## 已知限制
 
-- 面板只统计**当前打开的那个 SCO 页面**，切到别的练习页会自动重新扫描，不会缓存整单元的答案。
-- 长文本作答题（`fillinglong`）给出的是参考答案全文，可能超过 300 字。
-- 部分题目在源码里存在多个可接受答案，用 `/` 分隔（如 `adequate/enough`），按原样展示。
-- 若平台后续改版把答案从静态 HTML 挪到接口里，脚本的通用通道（XHR / fetch 响应扫描）仍有机会抓到，但不保证。
-
-## 免责声明
-
-本项目仅用于**个人学习辅助**，方便对照参考答案复盘错题。使用本脚本产生的一切后果由使用者自行承担，请遵守所在学校与课程平台的使用规定，不要用于代替完成考核。
+- 平台只把答案放进尚未加载的接口时，需要先打开对应练习页。
+- `.key` 数据不存在、仅提供录音的开放题无法自动生成标准答案。
+- 小题型或平台改版后，可展开“调试”查看是否抓到了新的 DOM 标记或响应字段。
 
 ## License
 
