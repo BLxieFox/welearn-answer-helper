@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WE Learn 源码答案提取器
 // @namespace    local.welearn.answer
-// @version      1.2.0
+// @version      1.2.1
 // @description  读取当前页面及所有 iframe 的 HTML 源码与网络响应，自动提取题目答案并在右下角面板展示，可一键复制
 // @author       local
 // @match        *://*.sflep.com/*
@@ -15,7 +15,8 @@
 
     // 同一个 frame 只注入一次
     if (window.__WL_ANSWER_V__) return;
-    window.__WL_ANSWER_V__ = '1.2.0';
+    const VERSION = '1.2.1';
+    window.__WL_ANSWER_V__ = VERSION;
 
     /* =====================================================================
      * 0. 基础工具
@@ -58,15 +59,16 @@
      * 1. 候选答案仓库
      * ===================================================================== */
 
-    const findings = new Map();   // key -> { kind, question, answer, where, score, t }
+    const findings = new Map();   // key -> { kind, question, answer, where, score, literal, t }
     let seq = 0;
 
     function addItem(it) {
         if (!it || !it.answer) return;
-        let answer = clip(it.answer, 300);
+        const answer = clip(it.answer, 300);
         if (!answer) return;
-        // 纯布尔值本身没有意义，直接丢掉
-        if (/^(?:true|false|null|undefined|0|1)$/i.test(answer)) return;
+        if (/^(?:null|undefined)$/i.test(answer)) return;
+        // 明确标注的文本答案可能就是 0、1 或 True/False。
+        if (!it.literal && /^(?:true|false|0|1)$/i.test(answer)) return;
 
         const question = clip(it.question || '', 120);
         const key = answer + '\u0001' + question;
@@ -83,6 +85,7 @@
             answer: answer,
             where: it.where || '',
             score: it.score || 0,
+            literal: !!it.literal,
             t: seq++
         });
     }
@@ -116,6 +119,7 @@
      * ===================================================================== */
 
     const CW_FILL_SEL = '[data-controltype="filling"],[data-controltype="fillinglong"]';
+    const CW_FIELD_SEL = 'input:not([type="hidden"]),textarea,select,[data-itemtype="input"],[data-itemtype="textarea"]';
     const CW_CHOICE_SEL = '[data-controltype="choice"]';
     const CW_SKIP_ITEMTYPE = /^(?:result|options|myresult|input|textarea|sn)$/;
     const CW_CHROME_TYPE = /^(?:submit|reset|submitinfo|toggle|none|pagecontrol|radiobox|mirrorcmd|specialpage|audio|playmedia|openclose|magnetposition|video|showdialog)$/;
@@ -135,7 +139,8 @@
         const tag = el.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
         const ct = el.getAttribute('data-controltype');
-        return ct === 'filling' || ct === 'fillinglong' || ct === 'choice';
+        return ct === 'filling' || ct === 'fillinglong' || ct === 'choice' ||
+            /^(?:input|textarea)$/.test(el.getAttribute('data-itemtype') || '');
     }
 
     // 把一块 DOM 压平成一串文字：目标空位 -> ①，其它空位 -> ▢，答案区/工具箱/说明文字略过
@@ -152,13 +157,13 @@
                 const tag = c.tagName;
                 if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
 
-                if (cwIsControl(c)) {
-                    const hit = target && (c === target || c.contains(target));
-                    text += hit ? CW_MARK : CW_OTHER;
+                const wrapsTarget = target && c !== target && c.contains(target);
+                if (c === target || (cwIsControl(c) && !wrapsTarget)) {
+                    text += c === target ? CW_MARK : CW_OTHER;
                     continue;
                 }
                 if (cwIsChrome(c)) continue;
-                if (c.hasAttribute('data-itemtype') &&
+                if (!wrapsTarget && c.hasAttribute('data-itemtype') &&
                     CW_SKIP_ITEMTYPE.test(c.getAttribute('data-itemtype'))) continue;
 
                 const blockish = CW_BLOCK_TAG.test(tag);
@@ -178,8 +183,10 @@
         for (let d = 0; d < 6 && node.parentElement; d++) {
             node = node.parentElement;
             const t = cwFlatten(node, el);
-            if (t && t.indexOf(CW_MARK) >= 0) best = t;
-            if (t.length >= 70 && t.indexOf(CW_MARK) >= 0) break;
+            if (!t.includes(CW_MARK)) continue;
+            best = t;
+            if (t.length >= 70 || (/^(?:P|LI|TD|TH|TR)$/.test(node.tagName) &&
+                clean(t.replace(/[①▢]/g, '')).length > 0)) break;
         }
         if (!best) best = CW_MARK;
 
@@ -191,7 +198,6 @@
                 body.slice(p + 1, p + 50) +
                 (p + 50 < body.length ? '…' : '');
         }
-        body = body.split(CW_MARK).join(CW_OTHER);
         return (sn ? sn + ' ' : '') + body;
     }
 
@@ -259,41 +265,47 @@
         return label;
     }
 
-    /**
-     * 提取课件原生格式的答案，返回命中条数。
-     * 命中 > 0 时说明当前文档就是课件页，通用规则就不用再跑了（避免误报）。
-     */
-    function scanCourseware(root, label) {
-        let added = 0;
-
+    function scanCourseware(root, label, handled) {
         safeQuery(root, CW_FILL_SEL).forEach((el) => {
-            const field = el.querySelector('[data-solution]') || el.querySelector('input, textarea');
-            const resultEl = el.querySelector('[data-itemtype="result"]');
-            const fromAttr = field ? clean(field.getAttribute('data-solution')) : '';
-            const fromResult = resultEl ? clean(resultEl.textContent) : '';
-
-            let answer = fromAttr || fromResult;
-            if (!answer) return;
-
-            const snEl = el.querySelector('[data-itemtype="sn"]');
+            const own = (selector) => safeQuery(el, selector).filter((node) => node.closest(CW_FILL_SEL) === el);
+            const candidates = own(CW_FIELD_SEL);
+            const markers = own('[data-solution]').filter((node) => clean(node.getAttribute('data-solution')));
+            let fields = candidates.filter((field) => !candidates.some((other) => other !== field && field.contains(other)));
+            if (!fields.length) fields = markers;
+            if (!fields.length) fields = [el];
+            const snEl = own('[data-itemtype="sn"]')[0];
             const sn = snEl ? clean(snEl.textContent) : '';
 
-            addItem({
-                kind: fromAttr ? '课件 填空' : '课件 填空（答案区）',
-                question: cwFillingQuestion(el, sn),
-                answer: clip(answer, 400),
-                where: cwWhere(el, label),
-                score: 100
+            fields.forEach((field, i) => {
+                const marker = field.closest('[data-solution]');
+                const ownAnswer = marker && (marker === el || el.contains(marker)) &&
+                    !fields.some((other) => other !== field && marker.contains(other))
+                    ? clean(marker.getAttribute('data-solution')) : '';
+                const fromAttr = ownAnswer || (fields.length === 1 && markers.length === 1
+                    ? clean(markers[0].getAttribute('data-solution')) : '');
+                // 共用结果区无法可靠分配到多个空，只在单空时兜底。
+                const result = !fromAttr && fields.length === 1 ? own('[data-itemtype="result"]')[0] : null;
+                const answer = fromAttr || clean(result?.textContent);
+                if (!answer) return;
+
+                const n = fields.length > 1 ? (sn ? sn + ' ' : '') + '[' + (i + 1) + ']' : sn;
+                addItem({
+                    kind: fromAttr ? '课件 填空' : '课件 填空（答案区）',
+                    question: cwFillingQuestion(field, n),
+                    answer,
+                    where: cwWhere(el, label),
+                    score: 100,
+                    literal: true
+                });
+                handled.add(field);
             });
-            added++;
         });
 
         safeQuery(root, CW_CHOICE_SEL).forEach((el) => {
-            added += cwChoiceItems(el, cwWhere(el, label));
+            if (cwChoiceItems(el, cwWhere(el, label))) handled.add(el);
         });
 
-        added += scanSpeakingCourseware(root, label);
-        return added;
+        scanSpeakingCourseware(root, label, handled);
     }
 
     /* =====================================================================
@@ -311,6 +323,8 @@
 
     const ADV_FILL_SEL = 'et-blank';
     const ADV_CHOICE_SEL = 'et-choice';
+    const ADV_SCOPE_SEL = 'et-item, tab';
+    const NATIVE_SEL = [CW_FILL_SEL, CW_CHOICE_SEL, ADV_FILL_SEL, ADV_CHOICE_SEL].join(',');
 
     function advVisibleTab(el) {
         try {
@@ -386,27 +400,32 @@
         return (sn ? sn + ' ' : '') + body;
     }
 
-    function advChoiceQuestion(el, fallbackIndex) {
-        let index = parseInt(el.getAttribute('et-index') || '', 10);
-        if (!isFinite(index) || index < 1) index = fallbackIndex + 1;
+    function advChoiceScope(el) {
+        return el.closest(ADV_SCOPE_SEL) || el.parentElement;
+    }
 
-        const tab = advVisibleTab(el);
+    function advChoiceQuestion(el, tab, fallbackIndex) {
+        let index = Number(el.getAttribute('et-index'));
+        if (!Number.isInteger(index) || index < 1) index = fallbackIndex;
+
         let questions = [];
+        const group = el.closest(ADV_SCOPE_SEL);
+        const isPrompt = (li) => li.closest(ADV_SCOPE_SEL) === group && !li.closest(
+            'et-choice, .video-js, et-audio, et-wordbank, .vjs-menu-content'
+        );
         try {
             const heading = safeQuery(tab, 'h1, h2, h3, h4').find((node) =>
-                /Questions?\s+for/i.test(clean(node.textContent))
+                node.closest(ADV_SCOPE_SEL) === group && /Questions?\s+for/i.test(clean(node.textContent))
             );
             if (heading && heading.parentElement) {
-                questions = safeQuery(heading.parentElement, 'ol > li, ul > li')
-                    .filter((li) => !li.closest(
-                        'et-choice, .video-js, et-audio, et-wordbank, .vjs-menu-content'
-                    ));
+                const next = heading.nextElementSibling;
+                const questionList = next?.matches('ol, ul') ? next : null;
+                questions = (questionList ? Array.from(questionList.children).filter((node) => node.matches('li')) :
+                    safeQuery(heading.parentElement, 'ol > li, ul > li')).filter(isPrompt);
             }
             if (!questions.length) {
                 questions = safeQuery(tab, 'li').filter((li) => {
-                    if (li.closest('et-choice, .video-js, et-audio, et-wordbank, .vjs-menu-content')) {
-                        return false;
-                    }
+                    if (!isPrompt(li)) return false;
                     const t = clean(li.textContent);
                     return t.length >= 5 && !/^Word Bank$/i.test(t);
                 });
@@ -417,6 +436,7 @@
         if (!stem) {
             let prev = el.previousElementSibling;
             for (let i = 0; prev && i < 4; i++, prev = prev.previousElementSibling) {
+                if (prev.matches('et-choice, et-wordbank, et-audio, .video-js') || prev.querySelector('et-choice')) break;
                 const t = clean(prev.textContent);
                 if (t.length >= 6) {
                     stem = t;
@@ -427,8 +447,7 @@
         return (index ? index + '. ' : '') + clip(stem || '选择题', 150);
     }
 
-    function scanSpeakingCourseware(root, label) {
-        let added = 0;
+    function scanSpeakingCourseware(root, label, handled) {
         const where = advWhere(root, label);
 
         safeQuery(root, ADV_FILL_SEL).forEach((el) => {
@@ -446,34 +465,39 @@
                 question: advQuestion(el, sn),
                 answer: clip(answer, 400),
                 where: where,
-                score: 120
+                score: 120,
+                literal: true
             });
-            added++;
+            handled.add(el);
         });
 
-        safeQuery(root, ADV_CHOICE_SEL).forEach((el, choiceIndex) => {
-            const options = safeQuery(el, 'li');
-            const correct = options.filter((li) => li.classList && li.classList.contains('key'));
-            if (!correct.length) return;
-
-            const answers = correct.map((li) => {
-                const i = options.indexOf(li);
-                const letter = String.fromCharCode(65 + (i >= 0 ? i : 0));
-                return letter + '. ' + clip(clean(li.textContent), 220);
-            }).filter((s) => !/^\w\.\s*$/.test(s));
+        const indices = new Map();
+        safeQuery(root, ADV_CHOICE_SEL).forEach((el) => {
+            const scope = advChoiceScope(el);
+            const index = (indices.get(scope) || 0) + 1;
+            indices.set(scope, index);
+            const options = safeQuery(el, 'li').filter((li) => {
+                if (li.closest(ADV_CHOICE_SEL) !== el) return false;
+                const outerOption = li.parentElement.closest('li');
+                return !outerOption || !el.contains(outerOption);
+            });
+            const answers = options.flatMap((li, i) => {
+                const isKey = li.matches('.key') || safeQuery(li, '.key').some((node) =>
+                    node.closest('li') === li && node.closest(ADV_CHOICE_SEL) === el);
+                const text = isKey ? clip(optionText(li), 220) : '';
+                return text ? [String.fromCharCode(65 + i) + '. ' + text] : [];
+            });
 
             if (!answers.length) return;
             addItem({
                 kind: '听说教程 · 选择',
-                question: advChoiceQuestion(el, choiceIndex),
+                question: advChoiceQuestion(el, scope, index),
                 answer: answers.join(' / '),
                 where: where,
                 score: 121
             });
-            added++;
+            handled.add(el);
         });
-
-        return added;
     }
 
     /* =====================================================================
@@ -490,6 +514,7 @@
         'data-right-answer', 'data-right', 'data-key', 'data-ans',
         'answer', 'correct', 'right'
     ];
+    const FLAG_ATTRS = new Set(['data-correct', 'data-right', 'correct', 'right']);
 
     const TRUTHY = /^(?:true|yes|y|1|correct|right|ok|on|对|正确|是)$/i;
     const FALSY = /^(?:false|no|n|0|0\.0|off|wrong|错误|否|不对)$/i;
@@ -577,6 +602,27 @@
         return '';
     }
 
+    // 在混合课件中保留通用参考答案行，但不把原生控件的文字再扫描一遍。
+    function fallbackText(root) {
+        if (!root.querySelector(NATIVE_SEL)) return String(root.innerText || root.textContent || '').slice(0, 200000);
+        const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                if (node.nodeType === 1 && node.matches(NATIVE_SEL + ',script,style,noscript,[hidden],.ng-hide')) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        const segments = [];
+        let length = 0;
+        for (let node; length < 200000 && (node = walker.nextNode());) {
+            const text = node.nodeType === 3 ? node.nodeValue :
+                (/^(?:DIV|P|LI|UL|OL|SECTION|ARTICLE|TR|TD|TH|BR|H[1-6])$/.test(node.tagName) ? '\n' : '');
+            if (text) { segments.push(text); length += text.length; }
+        }
+        return segments.join('').slice(0, 200000);
+    }
+
     /**
      * 扫描一个 document（真实页面 / iframe / DOMParser 解析结果都适用）
      */
@@ -585,15 +631,16 @@
         const root = doc.body || doc.documentElement;
         if (!root) return;
 
-        /* ---------- 2.0 课件原生格式（最高优先，命中即收工） ---------- */
-        if (scanCourseware(root, label) > 0) {
-            if (IS_TOP && typeof collectNav === 'function') collectNav(root);
-            return;
-        }
+        /* ---------- 2.0 课件原生格式优先；同页其他题仍可走通用规则 ---------- */
+        const handled = new Set();
+        scanCourseware(root, label, handled);
 
         /* ---------- 2.1 属性型答案 ---------- */
         const attrSel = ATTRS.map((a) => '[' + a + ']').join(',');
         safeQuery(root, attrSel).forEach((el) => {
+            for (let node = el; handled.size && node && node !== root; node = node.parentElement) {
+                if (handled.has(node)) return;
+            }
             for (let i = 0; i < ATTRS.length; i++) {
                 const name = ATTRS[i];
                 if (!el.hasAttribute(name)) continue;
@@ -602,8 +649,11 @@
 
                 let answer = '';
                 let score = 92;
+                const literal = !FLAG_ATTRS.has(name);
 
-                if (TRUTHY.test(v) || FALSY.test(v)) {
+                if (literal) {
+                    answer = v;
+                } else if (TRUTHY.test(v) || FALSY.test(v)) {
                     if (!TRUTHY.test(v)) continue;          // 明确标记"错误"，跳过
                     answer = optionText(el);                // 布尔标记 -> 该元素自身就是正确项
                     score = 88;
@@ -616,12 +666,13 @@
                     answer = v;
                 }
                 if (!answer) continue;
-                addItem({ kind: '属性 ' + name, question: contextText(el), answer, where: label, score });
+                addItem({ kind: '属性 ' + name, question: contextText(el), answer, where: label, score, literal });
             }
         });
 
         /* ---------- 2.2 class 标记型答案 ---------- */
         safeQuery(root, '[class]').forEach((el) => {
+            if (el.closest(NATIVE_SEL) || el.matches('input:not([type="hidden"]),textarea,[contenteditable="true"]')) return;
             const cls = el.classList;
             if (!cls || !cls.length) return;
 
@@ -645,8 +696,9 @@
             addItem({ kind: '样式 .' + hit, question: contextText(el), answer: text, where: label, score });
         });
 
-        /* ---------- 2.3 隐藏域 / 表单字段 ---------- */
-        safeQuery(root, 'input[type="hidden"], input[type="text"], textarea').forEach((el) => {
+        /* ---------- 2.3 隐藏域（不把用户的可编辑表单值当成答案） ---------- */
+        safeQuery(root, 'input[type="hidden"]').forEach((el) => {
+            if (el.closest(NATIVE_SEL)) return;
             const name = (el.name || '') + ' ' + (el.id || '');
             if (!/answer|correct|right|key|答案|标准/i.test(name)) return;
             const v = clean(el.value);
@@ -663,10 +715,9 @@
         /* ---------- 2.4 正文里的"答案：xxx" ---------- */
         let raw = '';
         try {
-            raw = String(root.innerText || root.textContent || '');
+            raw = fallbackText(root);
         } catch (e) { raw = ''; }
         if (raw) {
-            raw = raw.slice(0, 200000);
             const TEXT_RES = [
                 /(?:参考答案|正确答案|标准答案|答案|Answer|Correct\s+Answer)\s*[:：]\s*([^\n]{1,160})/gi,
                 /(?:答案|Answer)\s*(?:是|为|is)\s*[:：]?\s*([^\n]{1,160})/gi
@@ -932,7 +983,8 @@
                         question: it.question,
                         answer: it.answer,
                         where: it.where,
-                        score: it.score
+                        score: it.score,
+                        literal: it.literal
                     }));
                 if (!items.length) return;
                 window.top.postMessage({ __wlAnswer: 1, url: location.href, items: items }, '*');
@@ -950,7 +1002,8 @@
                 question: it.question || '',
                 answer: it.answer || '',
                 where: it.where || ('iframe · ' + shortUrl(d.url || '')),
-                score: (it.score || 0) + 1
+                score: (it.score || 0) + 1,
+                literal: it.literal === true
             }));
             scheduleRender();
         });
@@ -1368,7 +1421,7 @@
 
     function buildDebugText() {
         const lines = [];
-        lines.push('版本: 1.2.0');
+        lines.push('版本: ' + VERSION);
         lines.push('地址: ' + location.href);
         lines.push('同源 iframe: ' + countFrames());
         lines.push('抓取响应: ' + capturedCount + ' 条（有效扫描 ' + textScans + '/' + MAX_TEXT_SCANS + '）');
@@ -1455,8 +1508,10 @@
         observer.observe(document.body, {
             childList: true,
             subtree: true,
+            characterData: true,
             attributes: true,
-            attributeFilter: ['class', 'hidden']
+            attributeFilter: ['class', 'hidden', 'data-solution', 'data-controltype', 'data-itemtype',
+                'et-index', 'value', 'name', 'id', 'aria-label', 'title', ...ATTRS]
         });
     }
 
