@@ -1,10 +1,10 @@
 {
   "name": "welearn-answer-helper",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "scripts": {
     "build": "node scripts/build-extension.mjs",
-    "check": "npm run build && node --check extension/content.js && node --check welearn-answer-helper.user.js",
+    "check": "npm run build && node --check extension/content.js && node --check extension/bridge.js && node --check extension/background.js && node --check welearn-answer-helper.user.js",
     "test": "node --test"
   },
   "devDependencies": {

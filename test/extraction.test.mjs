@@ -8,7 +8,7 @@ const helperSource = await readFile(
   "utf8",
 );
 
-function createPage(body) {
+function createPage(body, beforeEvaluation) {
   const dom = new JSDOM(
     `<!doctype html><html><body>${body}</body></html>`,
     {
@@ -17,6 +17,7 @@ function createPage(body) {
       pretendToBeVisual: true,
     },
   );
+  beforeEvaluation?.(dom.window);
   dom.window.eval(helperSource);
   return dom;
 }
@@ -32,6 +33,10 @@ function panelItems(dom) {
     question: row.querySelector(".q").textContent,
     answer: row.querySelector(".a").textContent,
   }));
+}
+
+function panel(dom) {
+  return dom.window.document.querySelector("#wl-answer-helper-host")?.shadowRoot;
 }
 
 async function waitFor(check) {
@@ -194,4 +199,214 @@ test("rescans when only the existing answer text node changes", async (t) => {
   dom.window.document.querySelector(".key").firstChild.data = "late text";
   await waitFor(() => panelText(dom).includes("late text"));
   assert.deepEqual(panelItems(dom).map(({ answer }) => answer), ["late text"]);
+});
+
+test("shows only the active U6-style tab and matches choice prompts from the same item's Script", async (t) => {
+  const expectedFills = ["alpha", "beta", "gamma", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"];
+  const blanks = expectedFills.map((answer, i) => `word ${i + 1} <et-blank>
+    <span class="wrapper checked ${i < 7 ? "correct" : ""}">
+      <span class="blank">learner response</span><span class="key visible">${answer}</span>
+    </span></et-blank>`).join(" and ");
+  const dom = createPage(`
+    <header><h1>Listening Course</h1></header>
+    <div class="sco">
+      <et-task-title><h2>Listening Tasks – A Conversation</h2></et-task-title>
+      <et-item>
+        <et-tab>
+          <ul><li>Word Bank</li><li class="active">Exercise 1</li><li>Exercise 2</li></ul>
+          <tab class="ng-hide"><et-wordbank><span class="key">Not a question</span></et-wordbank></tab>
+          <tab><et-stem>
+            <et-audio><div class="video-js"><p>Video Player is loading.</p><ul><li>Playback rate</li></ul></div></et-audio>
+            <et-choice et-index="1"><div class="wrapper"><ol><li>No</li><li class="chosen key">First key</li></ol></div></et-choice>
+            <et-choice et-index="2"><div class="wrapper"><ol><li class="key">Second key</li><li class="chosen">Wrong</li></ol></div></et-choice>
+            <input type="hidden" name="answer-late" value="">
+          </et-stem></tab>
+          <tab class="ng-hide"><et-stem><p>Review ${blanks} in order.</p></et-stem></tab>
+        </et-tab>
+        <et-reference><p data-answer="Unscoped reference">Not part of the exercise</p></et-reference>
+        <et-script><div class="content"><div>
+          <h4>Questions for Exercise 2</h4><ol><li>Wrong exercise sentence?</li></ol>
+          <h4>Questions for Exercise 1</h4><ol><li>What is the topic?</li><li>Who answered the call?</li></ol>
+        </div></div></et-script>
+      </et-item>
+    </div>
+    <script type="application/json">{"correctAnswer":"stale inline text"}</script>`);
+  t.after(() => dom.window.close());
+  const choices = [
+    { question: "1. What is the topic?", answer: "B. First key" },
+    { question: "2. Who answered the call?", answer: "A. Second key" },
+  ];
+  await waitFor(() => panelItems(dom).length > 0);
+  assert.deepEqual(panelItems(dom), choices);
+  const doc = dom.window.document;
+  const shadow = doc.querySelector("#wl-answer-helper-host").shadowRoot;
+  const activate = (n) => {
+    doc.querySelectorAll("et-tab > ul > li").forEach((item, i) => item.classList.toggle("active", n === i));
+    doc.querySelectorAll("et-tab > tab").forEach((panel, i) => panel.classList.toggle("ng-hide", n !== i));
+  };
+
+  shadow.querySelector('[data-filter="choice"]').click();
+  activate(2);
+  doc.querySelector('[name="answer-late"]').value = "hidden late result";
+  await waitFor(() => panelItems(dom).length === expectedFills.length);
+  assert.deepEqual(panelItems(dom).map(({ answer }) => answer), expectedFills);
+  for (const [i, { question }] of panelItems(dom).entries()) {
+    assert.ok(question.startsWith(`${i + 1}. `) && question.includes("①"));
+    assert.doesNotMatch(question, /learner response|Video Player/);
+  }
+  assert.equal(shadow.querySelector('[data-filter].active').dataset.filter, "all");
+  assert.equal(shadow.querySelector('[data-filter="choice"]').disabled, true);
+
+  activate(0);
+  await waitFor(() => panelItems(dom).length === 0);
+  doc.querySelector('[name="answer-late"]').value = "";
+  activate(1);
+  await waitFor(() => panelItems(dom).length > 0);
+  assert.deepEqual(panelItems(dom), choices);
+  doc.querySelector("et-script").remove();
+  await waitFor(() => panelItems(dom)[0]?.question === "1. 选择题");
+  assert.deepEqual(panelItems(dom).map(({ question }) => question), ["1. 选择题", "2. 选择题"]);
+});
+
+test("replaces cross-origin course frame reports, including empty reports and detached frames", async (t) => {
+  const dom = createPage('<p data-answer="Shell data is not course data">Shell</p><iframe id="contentFrame"></iframe>');
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  await waitFor(() => Boolean(window.document.querySelector("#wl-answer-helper-host")));
+  const frame = window.document.querySelector("iframe");
+  const source = frame.contentWindow;
+  Object.defineProperty(frame, "contentDocument", { value: null });
+  const origin = "https://centercourseware.sflep.com";
+  const report = (items) => window.dispatchEvent(new window.MessageEvent("message", {
+    origin, source, data: { __wlAnswer: 2, url: `${origin}/test/index.html`, items },
+  }));
+  const old = { kind: "听说教程 · 选择", question: "Old question?", answer: "A. Old" };
+  const current = { kind: "听说教程 · 填空", question: "New question?", answer: "new" };
+  report([old]);
+  await waitFor(() => panelItems(dom)[0]?.answer === old.answer);
+  report([current]);
+  await waitFor(() => panelItems(dom)[0]?.answer === current.answer);
+  assert.deepEqual(panelItems(dom), [{ question: current.question, answer: current.answer }]);
+  report([]);
+  await waitFor(() => panelItems(dom).length === 0);
+  report([current]);
+  await waitFor(() => panelItems(dom)[0]?.answer === current.answer);
+  frame.dispatchEvent(new window.Event("load"));
+  await waitFor(() => panelItems(dom).length === 0);
+  report([current]);
+  await waitFor(() => panelItems(dom)[0]?.answer === current.answer);
+  frame.remove();
+  await waitFor(() => !panelItems(dom).some(({ answer }) => answer === current.answer));
+  assert.deepEqual(panelItems(dom).map(({ answer }) => answer), ["Shell data is not course data"]);
+});
+
+test("uses only the DOM version of a visible same-origin frame's exercise", async (t) => {
+  const dom = createPage('<iframe id="contentFrame"></iframe>');
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const frame = window.document.querySelector("iframe");
+  frame.contentDocument.body.innerHTML = '<p>Pick a sample: <et-blank><span class="blank"></span><span class="key">marker</span></et-blank></p>';
+  await waitFor(() => panelItems(dom)[0]?.answer === "marker");
+  window.dispatchEvent(new window.MessageEvent("message", {
+    origin: window.location.origin, source: frame.contentWindow,
+    data: { __wlAnswer: 2, url: window.location.href,
+      items: [{ answer: "marker", question: "Wrong prompt", kind: "听说教程 · 填空", score: 121 }] },
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(panelItems(dom), [{ question: "1. Pick a sample: ①", answer: "marker" }]);
+});
+
+test("preserves legacy received JSON fallback but suppresses it in a tabbed course", async (t) => {
+  const dom = createPage("<main></main>", (window) => {
+    window.fetch = async () => ({
+      headers: { get: () => "application/json" },
+      clone: () => ({ text: async () => '{"correctAnswer":"legacy key"}' }),
+    });
+  });
+  t.after(() => dom.window.close());
+  await dom.window.fetch("/fixtures/review");
+  await waitFor(() => panelItems(dom)[0]?.answer === "legacy key");
+  dom.window.document.querySelector("main").innerHTML = "<et-tab><tab>Word Bank</tab></et-tab>";
+  await waitFor(() => panelItems(dom).length === 0);
+  const shadow = dom.window.document.querySelector("#wl-answer-helper-host").shadowRoot;
+  shadow.querySelector('[data-act="scan"]').click();
+  assert.deepEqual(panelItems(dom), []);
+});
+
+test("one-click fill writes native, editable, and choice controls without submitting", async (t) => {
+  const dom = createPage(`
+    <et-tab><tab>
+      <p>Office: <et-blank><span class="wrapper">
+        <span class="blank" contenteditable="true"></span><span class="key">receptionist</span>
+      </span></et-blank></p>
+      <p>How old is Laura?</p>
+      <et-choice et-index="1"><ol><li>Twenty</li><li class="key">Twenty-nine</li></ol></et-choice>
+      <div data-controltype="filling"><p>City: <input data-solution="Madrid" value=""></p></div>
+      <button type="submit">Submit</button>
+    </tab></et-tab>`);
+  t.after(() => dom.window.close());
+  await waitFor(() => panelItems(dom).length >= 3);
+  let submitted = false;
+  dom.window.document.querySelector('button[type="submit"]').addEventListener("click", () => { submitted = true; });
+
+  panel(dom).querySelector('[data-act="fill"]').click();
+  await waitFor(() => dom.window.document.querySelector(".blank").textContent === "receptionist");
+  assert.equal(dom.window.document.querySelector("input").value, "Madrid");
+  assert.equal(dom.window.document.querySelectorAll("et-choice li")[1].classList.contains("chosen"), true);
+  assert.equal(submitted, false);
+});
+
+test("AI action sends the active field model and fills strict JSON answers", async (t) => {
+  let requestBody = null;
+  let authorization = "";
+  const dom = createPage(`
+    <et-tab><tab>
+      <h2>Conversation</h2>
+      <p>Laura works as a <et-blank><span class="wrapper"><span class="blank" contenteditable="true"></span><span class="key"></span></span></et-blank>.</p>
+      <p>Which city did she visit?</p>
+      <et-choice et-index="1"><ol><li>Rome</li><li>Madrid</li></ol></et-choice>
+      <et-script><p>Laura is a receptionist and traveled to Madrid.</p></et-script>
+    </tab></et-tab>`, (window) => {
+    window.localStorage.setItem("welearn.answerHelper.aiSettings.v1", JSON.stringify({
+      provider: "deepseek", endpoint: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-chat", apiKey: "test-key"
+    }));
+    window.GM_xmlhttpRequest = (options) => {
+      requestBody = JSON.parse(options.data);
+      authorization = options.headers.Authorization;
+      const user = JSON.parse(requestBody.messages[1].content);
+      const answers = user.fields.map((field) => ({
+        id: field.id, answer: field.type === "choice" ? "B" : "receptionist", confidence: 0.96,
+      }));
+      const content = JSON.stringify({ answers });
+      options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content } }] }) });
+    };
+  });
+  t.after(() => dom.window.close());
+  await waitFor(() => Boolean(panel(dom)));
+  panel(dom).querySelector('[data-act="ai"]').click();
+  await waitFor(() => dom.window.document.querySelector(".blank").textContent === "receptionist");
+  assert.equal(requestBody.model, "deepseek-chat");
+  assert.equal(authorization, "Bearer test-key");
+  assert.match(requestBody.messages[1].content, /receptionist and traveled to Madrid/);
+  assert.equal(dom.window.document.querySelectorAll("et-choice li")[1].classList.contains("chosen"), true);
+  await waitFor(() => panelItems(dom).some(({ answer }) => answer === "B. Madrid"));
+});
+
+test("settings use provider presets while keeping the saved key out of the panel markup", async (t) => {
+  const dom = createPage("<main></main>", (window) => {
+    window.localStorage.setItem("welearn.answerHelper.aiSettings.v1", JSON.stringify({
+      provider: "deepseek", endpoint: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-chat", apiKey: "very-secret-key"
+    }));
+  });
+  t.after(() => dom.window.close());
+  await waitFor(() => Boolean(panel(dom)));
+  panel(dom).querySelector('[data-act="settings"]').click();
+  const select = panel(dom).querySelector('[data-setting="provider"]');
+  select.value = "openai";
+  select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  assert.equal(panel(dom).querySelector('[data-setting="model"]').value, "gpt-4o-mini");
+  assert.equal(panel(dom).querySelector('[data-setting="apiKey"]').value, "");
+  assert.doesNotMatch(panel(dom).innerHTML, /very-secret-key/);
 });
