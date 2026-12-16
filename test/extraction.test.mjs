@@ -386,7 +386,8 @@ test("AI action sends the active field model and fills strict JSON answers", asy
   await waitFor(() => Boolean(panel(dom)));
   panel(dom).querySelector('[data-act="ai"]').click();
   await waitFor(() => dom.window.document.querySelector(".blank").textContent === "receptionist");
-  assert.equal(requestBody.model, "deepseek-chat");
+  // Legacy official preset should migrate without requiring the key again.
+  assert.equal(requestBody.model, "deepseek-flash");
   assert.equal(authorization, "Bearer test-key");
   assert.match(requestBody.messages[1].content, /receptionist and traveled to Madrid/);
   assert.equal(dom.window.document.querySelectorAll("et-choice li")[1].classList.contains("chosen"), true);
@@ -409,4 +410,89 @@ test("settings use provider presets while keeping the saved key out of the panel
   assert.equal(panel(dom).querySelector('[data-setting="model"]').value, "gpt-4o-mini");
   assert.equal(panel(dom).querySelector('[data-setting="apiKey"]').value, "");
   assert.doesNotMatch(panel(dom).innerHTML, /very-secret-key/);
+});
+
+test("AI opens usable defaults, reports errors and accepts a retry with a JSON array", async (t) => {
+  let calls = 0;
+  const dom = createPage('<et-blank><span class="blank" contenteditable="true"></span></et-blank>', (window) => {
+    window.GM_xmlhttpRequest = (options) => {
+      if (++calls === 1) return options.onload({ status: 401, responseText: "invalid key" });
+      const { fields } = JSON.parse(JSON.parse(options.data).messages[1].content);
+      const content = JSON.stringify([{ id: fields[0].id, answer: "retry" }]);
+      options.onload({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content } }] }) });
+    };
+  });
+  t.after(() => dom.window.close());
+  await waitFor(() => Boolean(panel(dom)));
+  const ai = panel(dom).querySelector('[data-act="ai"]');
+  ai.click();
+  assert.equal(panel(dom).querySelector('[data-setting="model"]').value, "deepseek-flash");
+  panel(dom).querySelector('[data-setting="apiKey"]').value = "test-key";
+  panel(dom).querySelector('[data-act="save-settings"]').click();
+  ai.click();
+  await waitFor(() => !ai.disabled);
+  assert.match(panel(dom).querySelector(".status").textContent, /401/);
+  ai.click();
+  await waitFor(() => !ai.disabled);
+  assert.equal(calls, 2);
+  assert.equal(dom.window.document.querySelector(".blank").textContent, "retry");
+});
+
+test("AI ignores unrelated frames and unlocks controls after a failed request", async (t) => {
+  let calls = 0;
+  const dom = createPage('<iframe src="https://example.org/"></iframe><et-blank><input></et-blank>', (window) => {
+    window.localStorage.setItem("welearn.answerHelper.aiSettings.v1", JSON.stringify({ apiKey: "test-key" }));
+    window.GM_xmlhttpRequest = (options) => {
+      calls++;
+      options.ontimeout();
+    };
+  });
+  t.after(() => dom.window.close());
+  await waitFor(() => Boolean(panel(dom)));
+  panel(dom).querySelector('[data-act="ai"]').click();
+  await waitFor(() => !panel(dom).querySelector('[data-act="fill"]').disabled);
+  assert.equal(calls, 1);
+  assert.match(panel(dom).querySelector(".status").textContent, /超时/);
+});
+
+test("extension bridge uses the custom model and preserves known answers", async (t) => {
+  const bridge = await readFile(new URL("../extension/bridge.js", import.meta.url), "utf8");
+  const background = await readFile(new URL("../extension/background.js", import.meta.url), "utf8");
+  let request;
+  const dom = createPage(`
+    <et-blank><input><span class="key">original</span></et-blank>
+    <et-blank><input></et-blank>`, (window) => {
+    window.localStorage.setItem("welearn.answerHelper.aiSettings.v1", JSON.stringify({
+      provider: "custom", endpoint: "https://example.org/v1/chat/completions",
+      model: "deepseek-chat", apiKey: "test-key"
+    }));
+    // jsdom does not populate the source or origin on postMessage.
+    window.postMessage = (data, origin) => {
+      if (origin !== window.location.origin) return;
+      window.dispatchEvent(new window.MessageEvent("message", { data, origin, source: window }));
+    };
+    let listener;
+    const runtime = {
+      onMessage: { addListener(fn) { listener = fn; } },
+      sendMessage(message, respond) {
+        listener(message, { tab: { url: window.location.href } }, respond);
+      }
+    };
+    const fetch = async (url, options) => {
+      request = { url, ...JSON.parse(options.body) };
+      const { fields } = JSON.parse(request.messages[1].content);
+      const content = JSON.stringify({ answers: fields.map(({ id }) => ({ id, answer: "new" })) });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content } }] }) };
+    };
+    new Function("chrome", "fetch", background)({ runtime }, fetch);
+    window.Function("chrome", bridge)({ runtime });
+  });
+  t.after(() => dom.window.close());
+  await waitFor(() => Boolean(panel(dom)));
+  panel(dom).querySelector('[data-act="ai"]').click();
+  await waitFor(() => !panel(dom).querySelector('[data-act="ai"]').disabled);
+  assert.equal(request?.url, "https://example.org/v1/chat/completions");
+  assert.equal(request.model, "deepseek-chat");
+  assert.deepEqual(Array.from(dom.window.document.querySelectorAll("et-blank input"), el => el.value),
+    ["original", "new"]);
 });

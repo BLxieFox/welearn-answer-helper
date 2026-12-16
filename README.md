@@ -4,6 +4,13 @@ WE Learn 课件答案识别与辅助填写工具。项目同时提供 **Microsof
 
 > 一键填写只修改当前练习的页面控件，不会点击平台提交按钮或调用提交接口。AI 识别会把你主动识别时的题目、选项和可见课程脚本发送给所选模型服务商；使用前请确认课程允许辅助工具，并遵守学校及平台规定。
 
+## 1.3.1 更新
+
+- 修复首次点击「AI 识别」时设置为空、请求结束后按钮一直禁用和错误信息不显示的问题。
+- 跳过无关外域框架，支持直接返回 JSON 数组的模型，保留课件已有答案。
+- DeepSeek 官方接口的旧默认模型自动切换为 [deepseek-flash](https://api-docs.deepseek.com/)，自定义接口保持原配置。
+- 扩展用户请重新加载扩展并刷新课件，Tampermonkey 用户请更新脚本并刷新课件。
+
 ## 1.3.0 更新
 
 - 重构题组模型：扫描、AI 和自动填写共用当前活动 Tab 的字段结构，只处理当前练习，避免隐藏题组、旧缓存和重复题干混入。
@@ -66,14 +73,14 @@ WE Learn 课件答案识别与辅助填写工具。项目同时提供 **Microsof
 
 | 服务商 | 默认接口 | 默认模型 |
 | --- | --- | --- |
-| DeepSeek | `https://api.deepseek.com/chat/completions` | `deepseek-chat` |
+| DeepSeek | `https://api.deepseek.com/chat/completions` | `deepseek-flash` |
 | OpenAI | `https://api.openai.com/v1/chat/completions` | `gpt-4o-mini` |
 | OpenRouter | `https://openrouter.ai/api/v1/chat/completions` | `openai/gpt-4o-mini` |
 | Moonshot | `https://api.moonshot.cn/v1/chat/completions` | `moonshot-v1-8k` |
 | 通义千问 | DashScope 兼容接口 | `qwen-plus` |
 | Gemini | Google OpenAI 兼容接口 | `gemini-2.5-flash` |
 
-自定义服务需实现 OpenAI 的 `chat/completions` 请求和响应格式。API 密钥保存在当前 WE Learn 页面的 `localStorage` 中；只有点击「AI 识别」时才会随请求发送给所选服务商。
+自定义服务需实现 OpenAI 的 `chat/completions` 请求和响应格式。API 密钥保存在当前 WE Learn 页面的 `localStorage` 中；点击「AI 识别」或在没有现成答案时点击「一键填写」都会调用已配置的模型。
 
 ## 支持范围
 

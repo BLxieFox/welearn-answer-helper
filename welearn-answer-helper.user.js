@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WE Learn 学习助手
 // @namespace    local.welearn.answer
-// @version      1.3.0
+// @version      1.3.1
 // @description  定位 WE Learn 当前练习，提取答案，支持主流模型 AI 补全与一键填写
 // @author       local
 // @match        *://*.sflep.com/*
@@ -22,7 +22,7 @@
 
     // 同一个 frame 只注入一次
     if (window.__WL_ANSWER_V__) return;
-    const VERSION = '1.3.0';
+    const VERSION = '1.3.1';
     window.__WL_ANSWER_V__ = VERSION;
 
     /* =====================================================================
@@ -38,7 +38,7 @@
     const AI_SETTINGS_KEY = 'welearn.answerHelper.aiSettings.v1';
     const AI_TIMEOUT = 90000;
     const PROVIDER_PRESETS = {
-        deepseek: { label: 'DeepSeek', endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat' },
+        deepseek: { label: 'DeepSeek', endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-flash' },
         openai: { label: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini' },
         openrouter: { label: 'OpenRouter', endpoint: 'https://openrouter.ai/api/v1/chat/completions', model: 'openai/gpt-4o-mini' },
         moonshot: { label: 'Moonshot', endpoint: 'https://api.moonshot.cn/v1/chat/completions', model: 'moonshot-v1-8k' },
@@ -1346,6 +1346,8 @@
             }
 
             if (d.__wlActionResponse === 1 && IS_TOP) {
+                if (pendingAction?.id !== d.id || pendingAction.sources.get(e.source) !== e.origin) return;
+                pendingAction.sources.delete(e.source);
                 receiveActionResult(d);
                 return;
             }
@@ -1377,7 +1379,10 @@
     function readAiSettings() {
         try {
             const saved = JSON.parse(localStorage.getItem(AI_SETTINGS_KEY) || '{}');
-            return { ...DEFAULT_AI_SETTINGS, ...saved };
+            const settings = { ...DEFAULT_AI_SETTINGS, ...saved };
+            if (settings.provider === 'deepseek' && settings.endpoint === PROVIDER_PRESETS.deepseek.endpoint &&
+                settings.model === 'deepseek-chat') settings.model = PROVIDER_PRESETS.deepseek.model;
+            return settings;
         } catch (e) { return { ...DEFAULT_AI_SETTINGS }; }
     }
 
@@ -1397,7 +1402,7 @@
 
     window.addEventListener('message', (e) => {
         const d = e.data;
-        if (!d || d.__wlBridgeResponse !== 1 || !bridgeWaiters.has(d.id)) return;
+        if (e.source !== window || e.origin !== location.origin || !d || d.__wlBridgeResponse !== 1 || !bridgeWaiters.has(d.id)) return;
         const waiter = bridgeWaiters.get(d.id);
         bridgeWaiters.delete(d.id);
         clearTimeout(waiter.timer);
@@ -1437,7 +1442,7 @@
                 });
             });
         }
-        if (window.chrome && document.documentElement?.dataset.wlBridge === '1') {
+        if (document.documentElement?.dataset.wlBridge === '1') {
             return bridgeRequest('ai.chat', { endpoint, headers, body }).then((result) => {
                 if (result?.ok) return result.text || '';
                 throw new Error('模型接口 HTTP ' + (result?.status || '?') + '：' + clip(result?.text, 180));
@@ -1475,8 +1480,8 @@
     }
 
     function parseAIAnswers(text) {
-        let raw = clean(text).replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-        if (!raw.startsWith('{')) {
+        let raw = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+        if (!raw.startsWith('[') && !raw.startsWith('{')) {
             const start = raw.indexOf('{');
             const end = raw.lastIndexOf('}');
             if (start >= 0 && end > start) raw = raw.slice(start, end + 1);
@@ -1539,6 +1544,14 @@
     }
 
     async function runLocalAction(action, settings = readAiSettings()) {
+        try {
+            return await applyExerciseAction(action, settings);
+        } catch (error) {
+            return { ok: false, message: '操作失败：' + (error.message || String(error)) };
+        }
+    }
+
+    async function applyExerciseAction(action, settings) {
         const model = buildExerciseModel(document);
         if (!model.fields.length) return { ok: false, code: 'no-fields', message: '当前练习没有可填写的填空题或选择题' };
 
@@ -1571,7 +1584,7 @@
         const applied = [];
         parsed.forEach((row) => {
             const field = byId.get(row.id);
-            if (field && applyFieldAnswer(field, row.answer)) applied.push({ field, answer: row.answer });
+            if (field && !field.knownAnswer && applyFieldAnswer(field, row.answer)) applied.push({ field, answer: row.answer });
         });
         filled = new Set([...known.map((field) => field.id),
             ...applied.map(({ field }) => field.id)]).size;
@@ -1599,8 +1612,7 @@
     }
 
     function finishAction(result) {
-        if (!pendingAction) return;
-        clearTimeout(pendingAction.timer);
+        if (pendingAction) clearTimeout(pendingAction.timer);
         pendingAction = null;
         setBusy(false);
         lastActionMessage = result?.message || '操作完成';
@@ -1625,25 +1637,29 @@
         const settings = readAiSettings();
         if (action === 'ai' && !settings.apiKey) {
             settingsOpen = true;
+            syncSettingsControls(settings);
             render();
             toast('请先配置 AI 服务商和 API 密钥');
             return;
         }
         setBusy(true, action === 'ai' ? 'AI 识别中…' : '填写中…');
         const frames = pageFrames(document);
-        if (!frames.length) {
+        const targets = frames.map((frame) => ({ frame, origin: targetOrigin(frame) }))
+            .filter(({ origin }) => isCourseOrigin(origin));
+        if (!frames.some((frame) => frame.id === 'contentFrame') &&
+            (!targets.length || buildExerciseModel(document).fields.length)) {
             const result = await runLocalAction(action, settings);
             finishAction(result);
             return;
         }
         const id = 'action-' + Date.now() + '-' + (++actionSeq);
-        const targets = frames.map((frame) => ({ frame, origin: targetOrigin(frame) })).filter((item) => item.origin);
         if (!targets.length) {
             finishAction({ message: '当前课件 frame 不可访问' });
             return;
         }
         pendingAction = {
             id, total: targets.length, results: [],
+            sources: new Map(targets.map(({ frame, origin }) => [frame.contentWindow, origin])),
             timer: setTimeout(() => finishAction({ message: '操作超时，请刷新课件后重试' }), AI_TIMEOUT + 5000)
         };
         targets.forEach(({ frame, origin }) => {
@@ -1885,12 +1901,12 @@
         <input data-setting="endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1/chat/completions">
       </label>
       <label class="field">模型名称
-        <input data-setting="model" type="text" autocomplete="off" spellcheck="false" placeholder="deepseek-chat">
+        <input data-setting="model" type="text" autocomplete="off" spellcheck="false" placeholder="deepseek-flash">
       </label>
       <label class="field">API 密钥
         <input data-setting="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="输入后将保存在本机浏览器">
       </label>
-      <div class="notice">点「AI 识别」时，当前题组的题干、选项和可见课程脚本会发送给你选择的模型服务商。密钥只保存在本机，不会写入源码或提交记录。</div>
+      <div class="notice">点「AI 识别」或无现成答案时点「一键填写」，当前题组的题干、选项和可见课程脚本会发送给你选择的模型服务商。密钥只保存在本机，不会写入源码或提交记录。</div>
       <div class="notice privacy">只自动填写页面控件，不会点击平台提交按钮。使用前请确认课程允许使用辅助工具。</div>
       <div class="settings-actions">
         <button class="btn primary" data-act="save-settings">保存设置</button>
@@ -2112,7 +2128,7 @@
                 render();
                 toast('已清除本机保存的密钥');
             } else if (act === 'fill' || act === 'ai') {
-                if (!busy) performAction(act);
+                if (!busy) performAction(act).catch((error) => finishAction({ message: '操作失败：' + error.message }));
             }
             else if (act === 'min') {
                 minimized = !minimized;

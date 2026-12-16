@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WE Learn 答案助手",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "识别 WE Learn 当前练习，支持 AI 补全、自动填写和新版听说教程。",
   "host_permissions": [
     "https://*/*",
