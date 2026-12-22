@@ -27,6 +27,12 @@ WE Learn 课件答案识别与辅助填写工具。项目同时提供 **Microsof
 2. 打开 [`welearn-answer-helper.user.js`](./welearn-answer-helper.user.js) 的 Raw 地址并安装。
 3. 刷新 WE Learn 页面。
 
+## 更新与版本检查
+
+- **浏览器扩展**：更新本地仓库后，在扩展管理页重新加载扩展，再刷新课件。
+- **用户脚本**：在 Tampermonkey 中更新脚本，再刷新课件。
+- 打开面板的「调试」，将运行版本与[最新 Release](https://github.com/BLxieFox/welearn-answer-helper/releases/latest) 对照。若仍显示旧版本，请检查是否同时启用了扩展和用户脚本。
+
 ## 使用
 
 - 面板自动显示当前练习中的填空答案和选择题正确项，并随 Word Bank / Exercise Tab 切换。
@@ -91,11 +97,6 @@ scripts/build-extension.mjs     # 用户脚本 -> 扩展构建脚本
 - `.key` 数据不存在、仅提供录音的开放题无法自动生成标准答案。
 - AI 识别需要你自己的模型 API 密钥；请求可能产生服务商费用，网络和模型输出也会影响准确率。
 - 小题型或平台改版后，可展开“调试”查看是否抓到了新的 DOM 标记或响应字段。
-
-## 贡献者
-
-- [BLxieFox](https://github.com/BLxieFox) · 项目作者与维护者
-- [ChatGPT](https://chatgpt.com/) 和 [Codex](https://openai.com/codex/) · AI 辅助工具，参与文档整理和版本说明迁移
 
 ## 许可证
 
